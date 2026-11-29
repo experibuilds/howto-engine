@@ -22,7 +22,13 @@ def ask(base: str, key: str, q: str) -> tuple[int, dict]:
         with urllib.request.urlopen(req, timeout=90) as r:
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        body = e.read()
+        try:
+            return e.code, json.loads(body or b"{}")
+        except ValueError:
+            return e.code, {"message": body[:200].decode(errors="replace")}
+    except (urllib.error.URLError, TimeoutError) as e:
+        return 0, {"message": str(e)[:200]}
 
 
 def main() -> None:
