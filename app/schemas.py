@@ -44,6 +44,7 @@ class Option(BaseModel):
     distance_km: Optional[float] = None
     posted: Optional[str] = None
     ships_nationwide: bool = False
+    from_open_web: bool = False
     score: int
     metrics: Metrics
     why: str
@@ -83,7 +84,7 @@ class AskResponse(BaseModel):
 class FeedbackRequest(BaseModel):
     query_id: UUID
     rank: Optional[int] = Field(None, ge=1, le=3, description="Which option (1 = pick)")
-    kind: Literal["acted", "found_better", "know_better", "wrong", "not_local"]
+    kind: Literal["acted", "found_better", "know_better", "wrong", "not_local", "opened"]
     better_url: Optional[HttpUrl] = None
     note: Optional[str] = Field(None, max_length=500)
 

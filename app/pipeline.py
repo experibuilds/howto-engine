@@ -16,7 +16,7 @@ from .limits import take_quota
 from .llm import complete_json
 from .rank import METRICS, dedupe, distance_score, haversine_km, local_median, price_score, total
 from .resilience import UpstreamError
-from .safety import allowed, clamp01, clean_text, domain_of, is_listing_page, to_number
+from .safety import allowed, clamp01, clean_text, domain_of, is_listing_page, is_safe_url, to_number
 from .schemas import AskRequest, AskResponse, Intent, Metrics, Option
 from .search import Hit, search_all
 
@@ -177,7 +177,12 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     cached = await _cache_get(key) if use_cache else None
     if cached:
         cached.update({"request_id": request_id, "cached": True})
-        return AskResponse(**cached)
+        resp = AskResponse(**cached)
+        opts = [o for o in [resp.pick, *resp.alternatives] if o]
+        resp.query_id = await _log_query(req, resp.region, resp.city, resp.lang, resp.intent.model_dump() if resp.intent else {},
+                                         None, opts, resp.compared, ["cache"], 0, _now_ms() - t0, None, user_id, device_id,
+                                         cached=True)
+        return resp
 
     # 2 ─ understand
     regions = ", ".join(cfg.regions) or "DE, PK"
@@ -229,103 +234,120 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         if await take_quota(cfg, p):
             providers.append(p)
     n = int(cfg.setting("results_per_provider", 8))
-    hits, report = await search_all(providers, queries[0], domains, n)
+    hits, report = await search_all(providers, queries[0], domains, n, region)
     if len({h.url for h in hits}) < 6 and len(queries) > 1 and providers:
-        more, report2 = await search_all(providers[:1], queries[1], domains, n)
+        more, report2 = await search_all(providers[:1], queries[1], domains, n, region)
         hits += more
         report.update({f"{k}+": v for k, v in report2.items()})
     timings["search"] = _now_ms() - t1
 
-    # filter: whitelist, https, no search/category pages, unique
-    seen: set[str] = set()
-    clean: list[Hit] = []
-    listing_fallback: list[Hit] = []
-    for h in hits:
-        if h.url in seen or not allowed(h.url, domains):
-            continue
-        seen.add(h.url)
-        h.title, h.text = clean_text(h.title, 160), clean_text(h.text, int(cfg.setting("result_text_chars", 550)))
-        (listing_fallback if is_listing_page(h.url) else clean).append(h)
-    if not clean:
-        clean = listing_fallback
-    clean = clean[: int(cfg.setting("max_candidates", 16))]
+    def _filter(raw_hits: list[Hit], allow: Optional[list[str]]) -> list[Hit]:
+        """https + whitelist (or open web), no search/category pages, unique."""
+        seen: set[str] = set()
+        good: list[Hit] = []
+        listing: list[Hit] = []
+        for h in raw_hits:
+            if h.url in seen or not (allowed(h.url, allow) if allow is not None else is_safe_url(h.url)):
+                continue
+            seen.add(h.url)
+            h.title, h.text = clean_text(h.title, 160), clean_text(h.text, int(cfg.setting("result_text_chars", 550)))
+            (listing if is_listing_page(h.url) else good).append(h)
+        return (good or listing)[: int(cfg.setting("max_candidates", 16))]
 
-    if not clean:
-        qid = await _log_query(req, region, city, lang, intent, domains, [], 0, models, tokens, _now_ms() - t0, "no_results", user_id, device_id)
-        return AskResponse(**base, query_id=qid, status="no_results", sources_checked=report,
-                           message="Nothing reliable found nearby yet.", timings_ms={**timings, "total": _now_ms() - t0})
-
-    # 5 ─ extract
-    t2 = _now_ms()
-    ex_prompt = (cfg.prompts.get("extract") or DEFAULT_EXTRACT_PROMPT) + f" Write 'why' and steps in {LANG_NAMES[lang]}."
-    payload = json.dumps({
-        "need": req.query, "clarification": req.clarification, "intent": intent_out.model_dump(), "user_city": city,
-        "results": [{"idx": i, "domain": domain_of(h.url), "title": h.title, "text": h.text, "published": h.published} for i, h in enumerate(clean)],
-    }, ensure_ascii=False)
-    if not await take_quota(cfg, "groq"):
-        raise UpstreamError("quota", "daily AI budget used up", retryable=False)
-    er = await complete_json(cfg, "extract", ex_prompt, payload, 2200)
-    tokens += er.tokens
-    models.append(er.model)
-    timings["extract"] = _now_ms() - t2
-
-    # 6 ─ build, filter by distance, score
+    clean = _filter(hits, domains)
     weights = cfg.weights_for(region, itype)
     radius = float((cfg.setting("default_radius_km", {}) or {}).get(region, 30))
     user_pt = _user_point(cfg, req, region, city)
     require_src = bool(cfg.setting("require_source_for_numbers", True))
-    raw = ext if isinstance(ext := er.data.get("candidates"), list) else []
-    used_idx: set[int] = set()
-    built: list[dict[str, Any]] = []
-    for c in raw[:12]:
-        if not isinstance(c, dict):
-            continue
-        i = c.get("idx")
-        if not isinstance(i, int) or not (0 <= i < len(clean)) or i in used_idx:
-            continue
-        used_idx.add(i)
-        h = clean[i]
-        price = to_number(c.get("price"))
-        km = _candidate_km(cfg, region, c.get("location"), user_pt, city)
-        ships = bool(c.get("ships_nationwide"))
-        if km is not None and km > radius and not ships and group in ("marketplace", "rent", "services"):
-            continue  # far away and not shippable: not useful to this user
-        src_trust = cfg.trust_for_domain(region, domain_of(h.url))
-        fresh_date = _freshness_from_date(h.published)
-        built.append({
-            "title": clean_text(c.get("title") or h.title, 140), "url": h.url, "source": domain_of(h.url),
-            "price": price, "currency": (c.get("currency") or currency) if price is not None else None,
-            "location": clean_text(c.get("location"), 80) or None, "distance_km": km,
-            "posted": clean_text(c.get("posted"), 40) or None, "ships_nationwide": ships,
-            "why": clean_text(c.get("why"), 240), "steps": _verified_steps(c.get("steps"), h.text, require_src),
-            "_m": {
-                "relevance": clamp01(c.get("relevance")),
-                "trust": clamp01(0.6 * (src_trust if src_trust is not None else 0.5) + 0.4 * clamp01(c.get("trust"))),
-                "freshness": fresh_date if fresh_date is not None else clamp01(c.get("freshness")),
-                "completeness": clamp01(c.get("completeness")),
-                "_dist_llm": clamp01(c.get("distance")),
-            },
-        })
-    median = local_median([b["price"] for b in built if b["price"] is not None])
-    for b in built:
-        ps, flags = price_score(b["price"], median, budget)
-        m = b.pop("_m")
-        m["price"] = ps
-        m["distance"] = distance_score(b["distance_km"], radius, b["ships_nationwide"], m.pop("_dist_llm"))
-        if "suspiciously_cheap" in flags:
-            m["trust"] *= 0.7
-        b["flags"] = flags
-        b["metrics"] = {k: round(m[k], 2) for k in METRICS}
-        b["score"] = total(b["metrics"], weights)
-    ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.3])
-    if not ranked:  # nothing strong: still give the best partial match rather than nothing
-        ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.15])[:1]
-    timings["rank"] = _now_ms() - t2 - timings["extract"]
+    examples = await _examples(cfg, region, itype)
+
+    async def _extract_rank(cands: list[Hit], open_web: bool) -> tuple[list[dict[str, Any]], Optional[float]]:
+        nonlocal tokens
+        t2 = _now_ms()
+        ex_prompt = (cfg.prompts.get("extract") or DEFAULT_EXTRACT_PROMPT) + f" Write 'why' and steps in {LANG_NAMES[lang]}."
+        payload = json.dumps({
+            "need": req.query, "clarification": req.clarification, "intent": intent_out.model_dump(), "user_city": city,
+            "examples_of_picks_people_acted_on": examples,
+            "results": [{"idx": i, "domain": domain_of(h.url), "title": h.title, "text": h.text, "published": h.published}
+                        for i, h in enumerate(cands)],
+        }, ensure_ascii=False)
+        if not await take_quota(cfg, "groq"):
+            raise UpstreamError("quota", "daily AI budget used up", retryable=False)
+        er = await complete_json(cfg, "extract", ex_prompt, payload, 2200)
+        tokens += er.tokens
+        models.append(er.model)
+        timings["extract" if not open_web else "extract_open_web"] = _now_ms() - t2
+        raw = ext if isinstance(ext := er.data.get("candidates"), list) else []
+        used_idx: set[int] = set()
+        built: list[dict[str, Any]] = []
+        for c in raw[:12]:
+            if not isinstance(c, dict):
+                continue
+            i = c.get("idx")
+            if not isinstance(i, int) or not (0 <= i < len(cands)) or i in used_idx:
+                continue
+            used_idx.add(i)
+            h = cands[i]
+            price = to_number(c.get("price"))
+            km = _candidate_km(cfg, region, c.get("location"), user_pt, city)
+            ships = bool(c.get("ships_nationwide"))
+            if km is not None and km > radius and not ships and group in ("marketplace", "rent", "services"):
+                continue  # far away and not shippable: not useful to this user
+            src_trust = float(cfg.setting("open_web_trust", 0.35)) if open_web else cfg.trust_for_domain(region, domain_of(h.url))
+            fresh_date = _freshness_from_date(h.published)
+            built.append({
+                "title": clean_text(c.get("title") or h.title, 140), "url": h.url, "source": domain_of(h.url),
+                "price": price, "currency": (c.get("currency") or currency) if price is not None else None,
+                "location": clean_text(c.get("location"), 80) or None, "distance_km": km,
+                "posted": clean_text(c.get("posted"), 40) or None, "ships_nationwide": ships, "from_open_web": open_web,
+                "why": clean_text(c.get("why"), 240), "steps": _verified_steps(c.get("steps"), h.text, require_src),
+                "_m": {
+                    "relevance": clamp01(c.get("relevance")),
+                    "trust": clamp01(0.6 * (src_trust if src_trust is not None else 0.5) + 0.4 * clamp01(c.get("trust"))),
+                    "freshness": fresh_date if fresh_date is not None else clamp01(c.get("freshness")),
+                    "completeness": clamp01(c.get("completeness")),
+                    "_dist_llm": clamp01(c.get("distance")),
+                },
+            })
+        median = local_median([b["price"] for b in built if b["price"] is not None])
+        for b in built:
+            ps, flags = price_score(b["price"], median, budget)
+            m = b.pop("_m")
+            m["price"] = ps
+            m["distance"] = distance_score(b["distance_km"], radius, b["ships_nationwide"], m.pop("_dist_llm"))
+            if "suspiciously_cheap" in flags:
+                m["trust"] *= 0.7
+            if open_web:
+                flags.append("wider_web")
+            b["flags"] = flags
+            b["metrics"] = {k: round(m[k], 2) for k in METRICS}
+            b["score"] = total(b["metrics"], weights)
+        ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.3])
+        if not ranked:  # nothing strong: still give the best partial match rather than nothing
+            ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.15])[:1]
+        return ranked, median
+
+    ranked: list[dict[str, Any]] = []
+    median: Optional[float] = None
+    if clean:
+        ranked, median = await _extract_rank(clean, open_web=False)
+
+    # 5b ─ open-web fallback: whitelist found nothing useful → one country-scoped search of the wider web
+    if not ranked and cfg.setting("open_web_fallback", True) and providers:
+        t3 = _now_ms()
+        ow_hits, ow_report = await search_all(providers[:2], queries[0], [], n, region)
+        report.update({f"open_web:{k}": v for k, v in ow_report.items()})
+        ow_clean = _filter(ow_hits, None)
+        timings["open_web_search"] = _now_ms() - t3
+        if ow_clean:
+            clean = ow_clean
+            ranked, median = await _extract_rank(ow_clean, open_web=True)
 
     if not ranked:
-        qid = await _log_query(req, region, city, lang, intent, domains, [], len(clean), models, tokens, _now_ms() - t0, "no_candidates", user_id, device_id)
+        qid = await _log_query(req, region, city, lang, intent, domains, [], len(clean), models, tokens, _now_ms() - t0,
+                               "no_results" if not clean else "no_candidates", user_id, device_id)
         return AskResponse(**base, query_id=qid, status="no_results", sources_checked=report, compared=len(clean),
-                           message="Found pages, but none was a good match.", timings_ms={**timings, "total": _now_ms() - t0})
+                           message="Nothing reliable found nearby yet.", timings_ms={**timings, "total": _now_ms() - t0})
 
     # 7 ─ answer
     k = 3 if cfg.setting("show_alternatives", True) else 1
@@ -345,15 +367,29 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     return resp
 
 
+async def _examples(cfg: Config, region: str, intent: Optional[str]) -> list[dict[str, Any]]:
+    """Few-shot examples learned from picks people actually acted on (see learn_from_feedback)."""
+    n = int(cfg.setting("learning_examples_per_intent", 3))
+    if n <= 0 or not intent:
+        return []
+    try:
+        rows = await db.select("learned_examples", {"select": "query,pick_title,pick_why", "region": f"eq.{region}",
+                                                    "intent": f"eq.{intent}", "order": "acted_count.desc", "limit": str(n)})
+    except Exception:
+        return []
+    return [{"question": r["query"], "picked": r["pick_title"], "why": r["pick_why"]} for r in rows]
+
+
 async def _log_query(req: AskRequest, region: str, city: Optional[str], lang: str, intent: dict[str, Any], domains: Optional[list[str]],
                      options: list[Option], found: int, models: list[str], tokens: int, latency: int, error: Optional[str],
-                     user_id: Optional[str], device_id: Optional[str], clarifying: Optional[str] = None) -> Optional[str]:
+                     user_id: Optional[str], device_id: Optional[str], clarifying: Optional[str] = None,
+                     cached: bool = False) -> Optional[str]:
     try:
         row = {
             "text": req.query[:500], "lang": lang, "region": region, "city": city, "lat": req.lat, "lng": req.lng,
             "intent": intent, "clarifying_question": clarifying, "sources_used": domains, "results_found": found,
             "models": models, "tokens": tokens, "latency_ms": latency, "error": error, "user_id": user_id,
-            "device_id": device_id,
+            "device_id": device_id, "cached": cached,
         }
         q = await db.insert("queries", row)
         qid = q[0]["id"]
@@ -361,7 +397,7 @@ async def _log_query(req: AskRequest, region: str, city: Optional[str], lang: st
             await db.insert("answers", [{
                 "query_id": qid, "rank": o.rank, "title": o.title, "url": o.url, "source_domain": o.source, "price": o.price,
                 "currency": o.currency, "location": o.location, "distance_km": o.distance_km, "score": o.score,
-                "metrics": o.metrics.model_dump(), "why": o.why, "steps": o.steps,
+                "metrics": o.metrics.model_dump(), "why": o.why, "steps": o.steps, "from_open_web": o.from_open_web,
             } for o in options], returning=False)
         return qid
     except Exception as e:
