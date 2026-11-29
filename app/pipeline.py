@@ -46,6 +46,26 @@ DEFAULT_EXTRACT_PROMPT = (
 )
 
 
+TYPE_GUIDE = {
+    "buy_new": "buy a new product from shops/online stores",
+    "buy_used": "buy a second-hand item from people/marketplaces",
+    "sell": "sell an item the person owns (not a business)",
+    "rent": "rent a flat/room/car/equipment for themselves",
+    "rent_out": "rent out something they own",
+    "borrow": "borrow something for a short time",
+    "lend": "lend something they own to others",
+    "hire_service": "hire a person or company (plumber, movers, tutor, cleaner)",
+    "go": "travel, transport, tickets, routes, getting somewhere",
+    "learn": "courses, classes, skills",
+    "get_done": "everyday errands: bank account, phone/internet plan, insurance, utilities",
+    "government": "IDs, passports, registrations, licences, permits, certificates, taxes, benefits",
+    "legal": "disputes, contracts, rights, lawyers",
+    "start_business": "start or register a business / freelancing",
+    "sell_business": "sell their own business, shop or company",
+    "find_job": "find a job",
+}
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -147,23 +167,24 @@ def _verified_steps(steps: Any, source_text: str, require_source: bool) -> list[
     return out
 
 
-async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, user_id: Optional[str], device_id: Optional[str]) -> AskResponse:
+async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, user_id: Optional[str], device_id: Optional[str],
+              use_cache: bool = True) -> AskResponse:
     t0 = _now_ms()
     timings: dict[str, int] = {}
 
     # 1 ─ cache
     key = cache_key(req)
-    cached = await _cache_get(key)
+    cached = await _cache_get(key) if use_cache else None
     if cached:
         cached.update({"request_id": request_id, "cached": True})
         return AskResponse(**cached)
 
     # 2 ─ understand
     regions = ", ".join(cfg.regions) or "DE, PK"
-    intents = ", ".join(cfg.intents) or "buy_new, buy_used, sell, rent, borrow, government, legal, start_business, get_done"
+    types = {k: TYPE_GUIDE.get(k, (v.get("label") or {}).get("en", k)) for k, v in cfg.intents.items()} or TYPE_GUIDE
     sys_prompt = cfg.prompts.get("intent_parse") or DEFAULT_INTENT_PROMPT
     user_msg = json.dumps({
-        "request": req.query, "clarification": req.clarification, "allowed_types": intents, "allowed_regions": regions,
+        "request": req.query, "clarification": req.clarification, "type_must_be_one_of": types, "allowed_regions": regions,
         "user_city_hint": req.city, "lang_override": req.lang,
     }, ensure_ascii=False)
     if not await take_quota(cfg, "groq"):
@@ -297,6 +318,8 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         b["metrics"] = {k: round(m[k], 2) for k in METRICS}
         b["score"] = total(b["metrics"], weights)
     ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.3])
+    if not ranked:  # nothing strong: still give the best partial match rather than nothing
+        ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.15])[:1]
     timings["rank"] = _now_ms() - t2 - timings["extract"]
 
     if not ranked:
