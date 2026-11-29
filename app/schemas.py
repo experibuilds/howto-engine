@@ -1,0 +1,99 @@
+"""Typed request/response models (these drive the Swagger docs)."""
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+from uuid import UUID
+
+from pydantic import BaseModel, Field, HttpUrl, field_validator
+
+Lang = Literal["en", "de", "ur", "roman_ur"]
+
+
+class AskRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=500, examples=["used bike in Berlin, max 200 euro"])
+    clarification: Optional[str] = Field(None, max_length=300, description="Answer to the engine's clarifying question, if one was asked")
+    region: Optional[Literal["DE", "PK"]] = Field(None, description="Override region; otherwise detected")
+    city: Optional[str] = Field(None, max_length=80)
+    lat: Optional[float] = Field(None, ge=-90, le=90)
+    lng: Optional[float] = Field(None, ge=-180, le=180)
+    lang: Optional[Lang] = Field(None, description="Override answer language; otherwise the user's own")
+
+    @field_validator("query", "clarification", "city")
+    @classmethod
+    def strip(cls, v: Optional[str]) -> Optional[str]:
+        return v.strip() if isinstance(v, str) else v
+
+
+class Metrics(BaseModel):
+    relevance: float
+    price: float
+    trust: float
+    freshness: float
+    distance: float
+    completeness: float
+
+
+class Option(BaseModel):
+    rank: int
+    title: str
+    url: str
+    source: str
+    price: Optional[float] = None
+    currency: Optional[str] = None
+    location: Optional[str] = None
+    distance_km: Optional[float] = None
+    posted: Optional[str] = None
+    ships_nationwide: bool = False
+    score: int
+    metrics: Metrics
+    why: str
+    steps: list[str] = []
+    flags: list[str] = []
+
+
+class Intent(BaseModel):
+    type: str
+    item: Optional[str] = None
+    budget_amount: Optional[float] = None
+    currency: Optional[str] = None
+    city: Optional[str] = None
+    region: Optional[str] = None
+    lang: Optional[str] = None
+
+
+class AskResponse(BaseModel):
+    request_id: str
+    query_id: Optional[str] = None
+    status: Literal["answer", "clarify", "no_results"]
+    lang: str
+    region: str
+    city: Optional[str] = None
+    intent: Optional[Intent] = None
+    clarifying_question: Optional[str] = None
+    pick: Optional[Option] = None
+    alternatives: list[Option] = []
+    local_median_price: Optional[float] = None
+    compared: int = 0
+    sources_checked: dict[str, Any] = {}
+    cached: bool = False
+    timings_ms: dict[str, int] = {}
+    message: Optional[str] = None
+
+
+class FeedbackRequest(BaseModel):
+    query_id: UUID
+    rank: Optional[int] = Field(None, ge=1, le=3, description="Which option (1 = pick)")
+    kind: Literal["acted", "found_better", "know_better", "wrong", "not_local"]
+    better_url: Optional[HttpUrl] = None
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class FeedbackResponse(BaseModel):
+    ok: bool
+    suggested_source: Optional[str] = None
+
+
+class ErrorResponse(BaseModel):
+    request_id: str
+    error: str
+    message: str
