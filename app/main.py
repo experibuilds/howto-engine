@@ -205,6 +205,14 @@ async def feedback(fb: FeedbackRequest, request: Request, who: Principal = Depen
     return FeedbackResponse(ok=True, suggested_source=suggested)
 
 
+@app.get("/v1/_debug/error", include_in_schema=False)
+async def debug_error(who: Principal = Depends(principal)) -> None:
+    """Internal-only: raise an error to verify Sentry wiring."""
+    if who.kind != "internal":
+        raise HTTPException(404, "not found")
+    raise RuntimeError("Sentry test error from howto-engine")
+
+
 @app.delete("/v1/me", tags=["privacy"], summary="Delete my stored queries, answers and feedback (GDPR)")
 async def delete_me(who: Principal = Depends(principal)) -> dict[str, Any]:
     if who.kind != "user":
