@@ -30,7 +30,9 @@ DEFAULT_INTENT_PROMPT = (
     "Return JSON: {type, item, budget_amount (number|null, convert 'lakh'=100000, 'k'=1000), currency, city, region (DE|PK|null), "
     "lang, search_queries (3 short queries written the way listings/pages on the local sites are written: German for German sites, "
     "English or Roman Urdu for Pakistani marketplaces — never Urdu script for search), "
-    "clarifying_question (null unless missing info would change the answer a lot; write it in the user's language and script)}."
+    "clarifying_question}. Infer region from city, language and currency (Urdu or Roman Urdu, rupees, lakh → PK; German, euro → DE). "
+    "clarifying_question must almost always be null: assume sensible defaults instead (any budget, any colour/size, whole country "
+    "for new items that ship). Ask only if the request is too vague to know WHAT the person wants. Write it in their language and script."
 )
 
 DEFAULT_EXTRACT_PROMPT = (
@@ -221,11 +223,11 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         if h.url in seen or not allowed(h.url, domains):
             continue
         seen.add(h.url)
-        h.title, h.text = clean_text(h.title, 200), clean_text(h.text, 900)
+        h.title, h.text = clean_text(h.title, 160), clean_text(h.text, int(cfg.setting("result_text_chars", 550)))
         (listing_fallback if is_listing_page(h.url) else clean).append(h)
     if not clean:
         clean = listing_fallback
-    clean = clean[: int(cfg.setting("max_candidates", 24))]
+    clean = clean[: int(cfg.setting("max_candidates", 16))]
 
     if not clean:
         qid = await _log_query(req, region, city, lang, intent, domains, [], 0, models, tokens, _now_ms() - t0, "no_results", user_id, device_id)
@@ -241,7 +243,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     }, ensure_ascii=False)
     if not await take_quota(cfg, "groq"):
         raise UpstreamError("quota", "daily AI budget used up", retryable=False)
-    er = await complete_json(cfg, "extract", ex_prompt, payload, 3500)
+    er = await complete_json(cfg, "extract", ex_prompt, payload, 2200)
     tokens += er.tokens
     models.append(er.model)
     timings["extract"] = _now_ms() - t2

@@ -21,6 +21,9 @@ def test_listing_pages_detected():
     assert not is_listing_page("https://kleinanzeigen.de/s-anzeige/fahrrad-28/123-217-3331")
     assert is_listing_page("https://www.olx.com.pk/karachi_g4060673/q-iphone-13")
     assert not is_listing_page("https://www.olx.com.pk/item/apple-iphone-13-iid-1120868136")
+    assert is_listing_page("https://zameen.com/Rentals_Flats_Apartments/2bed-rent/Karachi_North_Karachi-282.html")
+    assert not is_listing_page("https://www.zameen.com/Property/karachi_north_karachi_2_bed_flat-12345-1-1.html")
+    assert is_listing_page("https://www.pakwheels.com/used-cars/search/-/mk_toyota/")
 
 
 def test_clean_and_numbers():

@@ -14,6 +14,10 @@ LISTING_PATTERNS = [
         r"ebay\.de/(sch|b)/",
         r"olx\.com\.pk/(?!item/)[^/]+/?(q-|$)",
         r"daraz\.pk/catalog/",
+        r"zameen\.com/(Rentals|Homes|Plots|Commercial|Rentals_[A-Za-z_]+)/",  # zameen detail pages live under /Property/
+        r"pakwheels\.com/used-(cars|bikes)/search/",
+        r"immobilienscout24\.de/Suche/",
+        r"wg-gesucht\.de/wg-zimmer-in-[^/]+\.\d+\.0\.1\.\d+\.html",
         r"/search\?",
         r"/suche\b",
         r"[?&](q|query|keywords)=",
