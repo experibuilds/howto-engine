@@ -17,7 +17,8 @@ HERE = pathlib.Path(__file__).parent
 
 def ask(base: str, key: str, q: str) -> tuple[int, dict]:
     req = urllib.request.Request(f"{base}/v1/ask", data=json.dumps({"query": q}).encode(),
-                                 headers={"X-API-Key": key, "Content-Type": "application/json", "User-Agent": "howto-evals"})
+                                 headers={"X-API-Key": key, "Content-Type": "application/json", "User-Agent": "howto-evals",
+                                          "X-No-Cache": "1"})
     try:
         with urllib.request.urlopen(req, timeout=90) as r:
             return r.status, json.load(r)

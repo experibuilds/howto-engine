@@ -61,13 +61,15 @@ async def complete_json(cfg: Config, role: str, system: str, user: str, max_toke
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             }
             r = await client().post(url, json=body, headers={"Authorization": f"Bearer {key}"})
+            if r.status_code in (413, 429):  # rate/size limit: don't wait, move to the next model at once
+                raise UpstreamError(provider, f"HTTP {r.status_code} (limit)", r.status_code, retryable=False)
             raise_for_status(provider, r)
             d = r.json()
             content = d["choices"][0]["message"].get("content") or ""
             return LLMResult(_parse_json(content), f"{provider}/{model}", int(d.get("usage", {}).get("total_tokens", 0)))
 
         try:
-            return await guarded(f"llm:{provider}:{model}", call, retries=1, timeout=30)
+            return await guarded(f"llm:{provider}:{model}", call, retries=0, timeout=22)
         except UpstreamError as e:
             errors.append(str(e)[:160])
             continue

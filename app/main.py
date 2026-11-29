@@ -163,8 +163,9 @@ async def ask(req: AskRequest, request: Request, who: Principal = Depends(princi
         raise HTTPException(503, "maintenance")
     ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
     await enforce_request_limits(cfg, who.subject, ip, who.kind == "internal")
+    no_cache = who.kind == "internal" and request.headers.get("x-no-cache") == "1"
     return await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
-                              user_id=who.user_id, device_id=who.device_id)
+                              user_id=who.user_id, device_id=who.device_id, use_cache=not no_cache)
 
 
 @app.post("/v1/feedback", tags=["engine"], response_model=FeedbackResponse, summary="Record 'I went with it' / 'I know better'")

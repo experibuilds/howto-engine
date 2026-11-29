@@ -49,7 +49,7 @@ DEFAULT_EXTRACT_PROMPT = (
 TYPE_GUIDE = {
     "buy_new": "buy a new product from shops/online stores",
     "buy_used": "buy a second-hand item from people/marketplaces",
-    "sell": "sell an item the person owns (not a business)",
+    "sell": "sell an item the person owns — NOT a business, shop, café, restaurant or company (that is sell_business)",
     "rent": "rent a flat/room/car/equipment for themselves",
     "rent_out": "rent out something they own",
     "borrow": "borrow something for a short time",
@@ -61,7 +61,7 @@ TYPE_GUIDE = {
     "government": "IDs, passports, registrations, licences, permits, certificates, taxes, benefits",
     "legal": "disputes, contracts, rights, lawyers",
     "start_business": "start or register a business / freelancing",
-    "sell_business": "sell their own business, shop or company",
+    "sell_business": "sell or hand over their own business, shop, café, restaurant or company (e.g. 'mein Café verkaufen', 'apna business bechna')",
     "find_job": "find a job",
 }
 

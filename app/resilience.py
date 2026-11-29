@@ -109,7 +109,8 @@ async def guarded(
             last = UpstreamError(name, f"{type(e).__name__}: {str(e)[:200]}")
         if attempt < retries:
             await asyncio.sleep(0.4 * (2**attempt) + random.random() * 0.2)
-    b.failure()
+    if not (isinstance(last, UpstreamError) and last.status in (413, 429)):
+        b.failure()  # rate limits are expected on free tiers; don't trip the breaker for them
     log.warning("dependency_failed", extra={"dependency": name, "error": str(last)[:300]})
     raise last if isinstance(last, UpstreamError) else UpstreamError(name, str(last))
 
