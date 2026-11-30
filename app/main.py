@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import db, observability, pipeline
 from .auth import Principal, principal
 from .config import get_config
-from .limits import enforce_request_limits
+from .limits import charge, enforce_request_limits
 from .resilience import UpstreamError, breaker_states, close_client
 from .safety import domain_of, is_safe_url
 from .schemas import AskRequest, AskResponse, ErrorResponse, FeedbackRequest, FeedbackResponse
@@ -164,8 +164,11 @@ async def ask(req: AskRequest, request: Request, who: Principal = Depends(princi
     ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
     await enforce_request_limits(cfg, who.subject, ip, who.kind == "internal")
     no_cache = who.kind == "internal" and request.headers.get("x-no-cache") == "1"
-    return await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
+    resp = await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
                               user_id=who.user_id, device_id=who.device_id, use_cache=not no_cache)
+    if who.kind != "internal" and resp.status == "answer" and not resp.cached:
+        await charge(who.subject)
+    return resp
 
 
 @app.post("/v1/feedback", tags=["engine"], response_model=FeedbackResponse, summary="Record 'I went with it' / 'I know better'")

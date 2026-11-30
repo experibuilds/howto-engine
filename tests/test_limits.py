@@ -48,3 +48,26 @@ async def test_local_fallback_counts(monkeypatch):
     limits._local.clear()
     results = [await limits.hit("k", 60, 2) for _ in range(3)]
     assert results == [True, True, False]
+
+
+@pytest.mark.asyncio
+async def test_only_delivered_answers_count(monkeypatch):
+    limits._overrides.clear()
+    cfg = Config(settings={"queries_per_device_per_day": 2})
+    used = {"n": 2}
+
+    async def fake_select(table, params):
+        if table == "rate_counters":
+            return [{"count": used["n"]}]
+        return []
+
+    async def fake_rpc(fn, args):
+        return {"allowed": True}
+
+    monkeypatch.setattr(limits.db, "select", fake_select)
+    monkeypatch.setattr(limits.db, "rpc", fake_rpc)
+    with pytest.raises(Exception) as e:
+        await limits.enforce_request_limits(cfg, "u", "1.1.1.1", internal=False)
+    assert getattr(e.value, "status_code", None) == 429
+    used["n"] = 1
+    await limits.enforce_request_limits(cfg, "u", "1.1.1.1", internal=False)  # under limit: allowed

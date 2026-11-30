@@ -57,20 +57,40 @@ async def daily_limit_for(cfg: Config, subject: str) -> int:
     return default if value is None else value
 
 
+def _day_window_iso() -> str:
+    w = int(time.time() // 86400 * 86400)
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(w))
+
+
+async def used_today(subject: str) -> int:
+    """Answers already charged to this account today (read-only; never increments)."""
+    try:
+        rows = await db.select("rate_counters", {"select": "count", "key": f"eq.sub:{subject}", "window_start": f"eq.{_day_window_iso()}"})
+        return int(rows[0]["count"]) if rows else 0
+    except Exception as e:
+        log.warning("limit_store_unavailable", extra={"error": str(e)[:120]})
+        now = time.time()
+        return len([t for t in _local.get(f"sub:{subject}", []) if now - t < 86400])
+
+
+async def charge(subject: str) -> None:
+    """Count one delivered answer. Blocked, failed, clarifying and cached requests are never charged."""
+    await hit(f"sub:{subject}", 86400, 10**9)
+
+
 async def enforce_request_limits(cfg: Config, subject: str, ip: str, internal: bool) -> None:
     if internal:
         return
     daily = await daily_limit_for(cfg, subject)
-    if daily <= 0:
+    if daily <= 0 or await used_today(subject) >= daily:
         raise HTTPException(429, "daily limit reached (account)", headers={"Retry-After": "3600"})
     checks = [
         (f"ip:{ip}", 60, int(cfg.setting("queries_per_ip_per_minute", 10))),
-        (f"sub:{subject}", 86400, daily),
         ("global", 86400, int(cfg.setting("global_queries_per_day", 2000))),
     ]
     for key, window, limit in checks:
         if not await hit(key, window, limit):
-            scope = {"ip": "too many requests", "sub": "daily limit reached (account)", "global": "service busy today"}[key.split(":")[0]]
+            scope = {"ip": "too many requests", "global": "service busy today"}[key.split(":")[0]]
             raise HTTPException(429, scope, headers={"Retry-After": str(min(window, 3600))})
 
 
