@@ -30,7 +30,10 @@ DEFAULT_INTENT_PROMPT = (
     "Return JSON: {type, item, budget_amount (number|null, convert 'lakh'=100000, 'k'=1000), currency, city, region (DE|PK|null), "
     "lang, search_queries (3 short queries written the way listings/pages on the local sites are written: German for German sites, "
     "English or Roman Urdu for Pakistani marketplaces — never Urdu script for search), "
-    "clarifying_question}. Infer region from city, language and currency (Urdu or Roman Urdu, rupees, lakh → PK; German, euro → DE). "
+    "clarifying_question}. If user_country is given, the person lives there: write search_queries for that country's sites "
+    "(German for DE) even if they write Urdu or Roman Urdu. region: set it ONLY from a city or currency the person explicitly wrote; otherwise null. "
+    "NEVER infer region or currency from the language or script: a person writing Urdu or Roman Urdu may live in Germany. "
+    "currency: only if they wrote an amount with a currency word or sign, else null. "
     "clarifying_question must almost always be null: assume sensible defaults instead (any budget, any colour/size, whole country "
     "for new items that ship). Ask only if the request is too vague to know WHAT the person wants. Write it in their language and script."
 )
@@ -94,19 +97,51 @@ async def _cache_put(key: str, response: dict[str, Any], hours: float) -> None:
         pass
 
 
-def _resolve_region(cfg: Config, req: AskRequest, intent: dict[str, Any]) -> str:
-    for r in (req.region, intent.get("region")):
-        if r in cfg.regions:
-            return r
+_CUR_RE = {
+    "PKR": re.compile(r"(?:\brs\.?\s?\d|\brupees?\b|\brupay[ae]?\b|\bpkr\b|\blakh?\b|\bcrore\b|₨|روپ)", re.I),
+    "EUR": re.compile(r"(?:€|\beuros?\b|\beur\b)", re.I),
+}
+
+
+def written_currency(text: str) -> Optional[str]:
+    """Currency the person actually wrote (deterministic, never guessed from language)."""
+    found = [c for c, rx in _CUR_RE.items() if rx.search(text or "")]
+    return found[0] if len(found) == 1 else None
+
+
+def resolve_region(cfg: Config, req: AskRequest, intent: dict[str, Any]) -> tuple[str, str]:
+    """Region + where it came from. Language is never a signal (B1)."""
+    if req.region in cfg.regions:
+        return req.region, "request"
     for name in (req.city, intent.get("city")):
         for region in cfg.regions:
             if cfg.city(region, name):
-                return region
+                return region, "city"
     if req.lat is not None and req.lng is not None:
         near = min(cfg.cities, key=lambda c: haversine_km((req.lat, req.lng), (c["lat"], c["lng"])), default=None)  # type: ignore[arg-type]
         if near:
-            return near["region"]
-    return "PK" if intent.get("lang") in ("ur", "roman_ur") else "DE"
+            return near["region"], "location"
+    cur = written_currency(req.query)
+    for code, r in cfg.regions.items():
+        if cur and (r.get("currency") or "").upper() == cur:
+            return code, "currency"
+    default = str(cfg.setting("default_region", "DE"))
+    return (default if default in cfg.regions or not cfg.regions else next(iter(cfg.regions))), "default"
+
+
+def _resolve_region(cfg: Config, req: AskRequest, intent: dict[str, Any]) -> str:
+    return resolve_region(cfg, req, intent)[0]
+
+
+def convert_budget(cfg: Config, amount: Optional[float], frm: Optional[str], to: Optional[str]) -> Optional[float]:
+    """Budget written in another currency (e.g. '1 lakh' while in Germany) → region currency, via the fx_rates setting."""
+    if amount is None or not frm or not to or frm.upper() == to.upper():
+        return amount
+    rates = cfg.setting("fx_rates", {}) or {}
+    rate = rates.get(f"{frm.upper()}_{to.upper()}")
+    if rate is None and rates.get(f"{to.upper()}_{frm.upper()}"):
+        rate = 1 / float(rates[f"{to.upper()}_{frm.upper()}"])
+    return round(amount * float(rate), 2) if rate else None
 
 
 def _user_point(cfg: Config, req: AskRequest, region: str, city: Optional[str]) -> Optional[tuple[float, float]]:
@@ -190,7 +225,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     sys_prompt = cfg.prompts.get("intent_parse") or DEFAULT_INTENT_PROMPT
     user_msg = json.dumps({
         "request": req.query, "clarification": req.clarification, "type_must_be_one_of": types, "allowed_regions": regions,
-        "user_city_hint": req.city, "lang_override": req.lang,
+        "user_city_hint": req.city, "user_country": req.region, "lang_override": req.lang,
     }, ensure_ascii=False)
     if not await take_quota(cfg, "groq"):
         raise UpstreamError("quota", "daily AI budget used up", retryable=False)
@@ -199,11 +234,22 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     timings["understand"] = _now_ms() - t0
     itype = intent.get("type") if intent.get("type") in cfg.intents or not cfg.intents else "get_done"
     lang = req.lang or (intent.get("lang") if intent.get("lang") in LANG_NAMES else "en")
-    region = _resolve_region(cfg, req, intent)
-    city_row = cfg.city(region, req.city or intent.get("city"))
-    city = city_row["name"] if city_row else (req.city or intent.get("city"))
-    currency = intent.get("currency") or cfg.regions.get(region, {}).get("currency")
+    region, region_source = resolve_region(cfg, req, intent)
+    city_row = cfg.city(region, req.city) or cfg.city(region, intent.get("city"))
+    raw_city = req.city or intent.get("city")
+    if city_row:
+        city = city_row["name"]
+    elif raw_city and any(cfg.city(r, raw_city) for r in cfg.regions if r != region):
+        city = None  # a city from another country never mixes into this region's answer (B1)
+    else:
+        city = raw_city
+    region_cur = cfg.regions.get(region, {}).get("currency")
     budget = to_number(intent.get("budget_amount"))
+    wrote = written_currency(req.query) or (intent.get("currency") if budget is not None else None)
+    budget = convert_budget(cfg, budget, wrote, region_cur) if budget is not None else None
+    currency = region_cur or intent.get("currency")
+    intent["region_source"] = region_source
+    intent["region_guess"] = intent.pop("region", None)
     intent_out = Intent(type=itype or "get_done", item=intent.get("item"), budget_amount=budget, currency=currency,
                         city=city, region=region, lang=lang)
 

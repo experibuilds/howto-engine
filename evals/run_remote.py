@@ -15,8 +15,8 @@ import urllib.request
 HERE = pathlib.Path(__file__).parent
 
 
-def ask(base: str, key: str, q: str) -> tuple[int, dict]:
-    req = urllib.request.Request(f"{base}/v1/ask", data=json.dumps({"query": q}).encode(),
+def ask(base: str, key: str, q: str, send: dict | None = None) -> tuple[int, dict]:
+    req = urllib.request.Request(f"{base}/v1/ask", data=json.dumps({"query": q, **(send or {})}).encode(),
                                  headers={"X-API-Key": key, "Content-Type": "application/json", "User-Agent": "howto-evals",
                                           "X-No-Cache": "1"})
     try:
@@ -47,7 +47,7 @@ def main() -> None:
     rows = []
     for i, s in enumerate(sc):
         t = time.time()
-        code, d = ask(base, key, s["q"])
+        code, d = ask(base, key, s["q"], s.get("send"))
         checks = {}
         if s.get("expect_clarify"):
             checks["clarify_or_answer"] = d.get("status") in ("clarify", "answer")

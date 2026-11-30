@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
@@ -19,7 +20,8 @@ from .config import get_config
 from .limits import charge, enforce_request_limits
 from .resilience import UpstreamError, breaker_states, close_client
 from .safety import domain_of, is_safe_url
-from .schemas import AskRequest, AskResponse, ErrorResponse, FeedbackRequest, FeedbackResponse
+from .schemas import (AskRequest, AskResponse, AvailabilityResponse, ErrorResponse, FeedbackRequest, FeedbackResponse, MeResponse,
+                      PingRequest, UsernameRequest, UsernameResult)
 from .settings import settings
 
 observability.setup()
@@ -162,7 +164,12 @@ async def ask(req: AskRequest, request: Request, who: Principal = Depends(princi
     if cfg.setting("maintenance_mode", False) and who.kind != "internal":
         raise HTTPException(503, "maintenance")
     ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
-    await enforce_request_limits(cfg, who.subject, ip, who.kind == "internal")
+    try:
+        await enforce_request_limits(cfg, who.subject, ip, who.kind == "internal")
+    except HTTPException as e:
+        if e.status_code == 429 and "account" in str(e.detail):
+            await _touch(who, "limit_hit")
+        raise
     no_cache = who.kind == "internal" and request.headers.get("x-no-cache") == "1"
     resp = await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
                               user_id=who.user_id, device_id=who.device_id, use_cache=not no_cache)
@@ -222,7 +229,69 @@ async def delete_me(who: Principal = Depends(principal)) -> dict[str, Any]:
         raise HTTPException(401, "sign in (anonymous is fine) to delete your data")
     deleted = 0
     if who.user_id:
+        await db.rpc("delete_profile", {"p_user": who.user_id})
         deleted += await db.delete("queries", {"user_id": f"eq.{who.user_id}"})
     if who.device_id:
         deleted += await db.delete("queries", {"device_id": f"eq.{who.device_id}"})
     return {"ok": True, "deleted_queries": deleted}
+
+
+# ───────── me: username (#9) + activity (#10) ─────────
+def _need_user(who: Principal) -> str:
+    if who.kind != "user" or not who.user_id:
+        raise HTTPException(401, "sign in (anonymous is fine) first")
+    return who.user_id
+
+
+async def _touch(who: Principal, kind: str, version: Optional[str] = None, platform: Optional[str] = None) -> None:
+    try:
+        await db.rpc("touch_activity", {"p_user": who.user_id, "p_device": who.device_id, "p_kind": kind,
+                                        "p_version": version, "p_platform": platform,
+                                        "p_anonymous": who.is_anonymous if who.user_id else None})
+    except UpstreamError as e:  # activity is best effort, never blocks the user
+        log.warning("touch_failed", extra={"error": str(e)[:120]})
+
+
+@app.get("/v1/me", tags=["me"], response_model=MeResponse, summary="My profile: username and when I can change it")
+async def me(who: Principal = Depends(principal)) -> MeResponse:
+    uid = _need_user(who)
+    rows = await db.select("profiles", {"select": "username,username_changed_at", "user_id": f"eq.{uid}"})
+    p = rows[0] if rows else {}
+    next_at = None
+    if p.get("username_changed_at"):
+        cfg = await get_config()
+        days = int(cfg.setting("username_change_days", 30))
+        next_at = (datetime.fromisoformat(p["username_changed_at"].replace("Z", "+00:00")) + timedelta(days=days)).isoformat()
+    return MeResponse(user_id=uid, username=p.get("username"), next_change_at=next_at, is_anonymous=who.is_anonymous)
+
+
+@app.post("/v1/me/username", tags=["me"], response_model=UsernameResult, summary="Pick or change my username")
+async def set_username(body: UsernameRequest, request: Request, who: Principal = Depends(principal)) -> UsernameResult:
+    uid = _need_user(who)
+    from .limits import hit
+    if not await hit(f"uname:{uid}", 3600, 20):
+        raise HTTPException(429, "too many attempts")
+    res = await db.rpc("set_username", {"p_user": uid, "p_name": body.username, "p_admin": False})
+    return UsernameResult(**(res or {"ok": False}))
+
+
+@app.get("/v1/username/available", tags=["me"], response_model=AvailabilityResponse, summary="Is this username free?")
+async def username_available(name: str, request: Request, who: Principal = Depends(principal)) -> AvailabilityResponse:
+    _need_user(who)
+    ip = (request.headers.get("x-forwarded-for") or "?").split(",")[0].strip()
+    from .limits import hit
+    if not (await hit(f"uavail:{who.subject}", 60, 30) and await hit(f"uavail-ip:{ip}", 3600, 300)):
+        raise HTTPException(429, "too many checks")
+    res = await db.rpc("username_available", {"p_name": name[:40]})
+    return AvailabilityResponse(**(res or {"available": False}))
+
+
+@app.post("/v1/me/ping", tags=["me"], summary="App opened / history answer reopened (no content, throttled)")
+async def ping(body: PingRequest, who: Principal = Depends(principal)) -> dict[str, bool]:
+    if who.kind == "public":
+        raise HTTPException(401, "sign in (anonymous is fine) first")
+    from .limits import hit
+    if not await hit(f"ping:{who.subject}", 3600, 60):
+        return {"ok": True}  # silently drop floods
+    await _touch(who, body.kind, body.app_version, body.platform)
+    return {"ok": True}

@@ -25,6 +25,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "max_clarifying_questions": 1,
     "cache_ttl_hours": {"default": 24},
     "default_radius_km": {"DE": 30, "PK": 25},
+    "default_region": "DE",
+    "fx_rates": {"EUR_PKR": 320.0},
     "queries_per_device_per_day": 4,
     "queries_per_ip_per_minute": 10,
     "global_queries_per_day": 2000,

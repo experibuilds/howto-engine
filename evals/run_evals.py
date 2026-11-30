@@ -62,7 +62,7 @@ async def main() -> None:
     for i, sc in enumerate(scenarios):
         t = time.time()
         try:
-            resp = (await run(cfg, AskRequest(query=sc["q"]), request_id=f"eval-{uuid.uuid4().hex[:8]}",
+            resp = (await run(cfg, AskRequest(query=sc["q"], **sc.get("send", {})), request_id=f"eval-{uuid.uuid4().hex[:8]}",
                               subject="eval", user_id=None, device_id="eval")).model_dump(mode="json")
             err = None
         except UpstreamError as e:

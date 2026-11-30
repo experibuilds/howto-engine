@@ -86,3 +86,38 @@ def test_cache_key_normalizes():
     a = cache_key(AskRequest(query="Used  Bike Berlin"))
     b = cache_key(AskRequest(query="used bike berlin"))
     assert a == b
+
+
+# ── B1: language must never decide the country ──
+from app.pipeline import convert_budget, resolve_region, written_currency  # noqa: E402
+
+_CFG = Config(regions={"DE": {"code": "DE", "currency": "EUR"}, "PK": {"code": "PK", "currency": "PKR"}},
+              cities=[{"region": "PK", "name": "Karachi", "aliases": ["KHI"], "lat": 24.8, "lng": 67.0},
+                      {"region": "DE", "name": "Berlin", "aliases": [], "lat": 52.5, "lng": 13.4}])
+
+
+def test_request_region_beats_language_and_city():
+    for lang in ("en", "de", "ur", "roman_ur"):
+        req = AskRequest(query="Berlin mein purani cycle chahiye", region="DE", lang=lang)
+        assert resolve_region(_CFG, req, {"region": "PK", "lang": lang}) == ("DE", "request")
+        req = AskRequest(query="purani cycle chahiye Karachi", region="DE", lang=lang)
+        assert resolve_region(_CFG, req, {"region": "PK", "city": "Karachi"}) == ("DE", "request")
+
+
+def test_no_region_language_is_ignored():
+    req = AskRequest(query="mujhe purani cycle chahiye")
+    assert resolve_region(_CFG, req, {"region": "PK", "lang": "roman_ur"}) == ("DE", "default")
+    req = AskRequest(query="purani cycle chahiye 20 hazar rupay")
+    assert resolve_region(_CFG, req, {"lang": "roman_ur"}) == ("PK", "currency")
+    req = AskRequest(query="cycle chahiye KHI")
+    assert resolve_region(_CFG, req, {"city": "KHI"}) == ("PK", "city")
+
+
+def test_written_currency_and_conversion():
+    assert written_currency("bike max 1 lakh") == "PKR"
+    assert written_currency("Fahrrad bis 200 €") == "EUR"
+    assert written_currency("mujhe cycle chahiye") is None
+    assert written_currency("200 euro or 60000 rupees") is None
+    assert convert_budget(_CFG, 100000, "PKR", "EUR") == round(100000 / 320, 2)
+    assert convert_budget(_CFG, 200, "EUR", "EUR") == 200
+    assert convert_budget(Config(), 10, "USD", "EUR") is None

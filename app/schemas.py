@@ -98,3 +98,37 @@ class ErrorResponse(BaseModel):
     request_id: str
     error: str
     message: str
+
+
+class UsernameRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=20, examples=["swift_otter42"])
+
+    @field_validator("username")
+    @classmethod
+    def strip(cls, v: str) -> str:
+        return v.strip()
+
+
+class PingRequest(BaseModel):
+    kind: Literal["app_open", "history_open"] = "app_open"
+    app_version: Optional[str] = Field(None, max_length=20)
+    platform: Optional[Literal["ios", "android", "web"]] = None
+
+
+class MeResponse(BaseModel):
+    user_id: str
+    username: Optional[str] = None
+    next_change_at: Optional[str] = None
+    is_anonymous: bool = True
+
+
+class UsernameResult(BaseModel):
+    ok: bool
+    username: Optional[str] = None
+    error: Optional[Literal["format", "looks_like_contact", "not_allowed", "taken", "cooldown", "locked"]] = None
+    next_change_at: Optional[str] = None
+
+
+class AvailabilityResponse(BaseModel):
+    available: bool
+    reason: Optional[str] = None
