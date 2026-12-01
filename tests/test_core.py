@@ -136,3 +136,40 @@ def test_refine_normalises_llm_output():
     assert qs[0]["options"] == ["< €100", "€100–200", "300"]
     assert len(qs[1]["options"]) == 5
     assert _norm("nope") == []
+
+
+def test_log_query_keeps_line_without_trace_column(monkeypatch):
+    """Before migration 0010 the trace column is missing: the question must still be logged."""
+    import asyncio
+
+    from app import db, pipeline
+
+    calls = []
+
+    async def fake_insert(table, row, returning=True):
+        calls.append(dict(row))
+        if "trace" in row:
+            raise RuntimeError("column queries.trace does not exist")
+        return [{"id": "q1"}]
+
+    monkeypatch.setattr(db, "insert", fake_insert)
+    req = AskRequest(query="used bike berlin")
+    qid = asyncio.run(pipeline._log_query(req, "DE", "Berlin", "en", {}, None, [], 0, [], 0, 10, None, None, None,
+                                          trace={"status": "answer"}))
+    assert qid == "q1" and len(calls) == 2 and "trace" not in calls[1]
+
+
+def test_log_failure_records_status(monkeypatch):
+    import asyncio
+
+    from app import db, pipeline
+
+    rows = []
+
+    async def fake_insert(table, row, returning=True):
+        rows.append(row)
+        return [{"id": "q2"}]
+
+    monkeypatch.setattr(db, "insert", fake_insert)
+    asyncio.run(pipeline.log_failure(AskRequest(query="anmeldung"), "quota", 120, None, "dev1"))
+    assert rows[0]["error"] == "failed:quota" and rows[0]["trace"]["status"] == "failed"

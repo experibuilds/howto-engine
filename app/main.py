@@ -171,8 +171,14 @@ async def ask(req: AskRequest, request: Request, who: Principal = Depends(princi
             await _touch(who, "limit_hit")
         raise
     no_cache = who.kind == "internal" and request.headers.get("x-no-cache") == "1"
-    resp = await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
-                              user_id=who.user_id, device_id=who.device_id, use_cache=not no_cache)
+    started = time.monotonic()
+    try:
+        resp = await pipeline.run(cfg, req, request_id=request.state.request_id, subject=who.subject,
+                                  user_id=who.user_id, device_id=who.device_id, use_cache=not no_cache)
+    except Exception as e:
+        code = getattr(e, "dependency", None) or type(e).__name__
+        await pipeline.log_failure(req, str(code), int((time.monotonic() - started) * 1000), who.user_id, who.device_id)
+        raise
     if who.kind != "internal" and resp.status == "answer" and not resp.cached:
         await charge(who.subject)
     return resp

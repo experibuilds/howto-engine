@@ -206,6 +206,8 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
               use_cache: bool = True) -> AskResponse:
     t0 = _now_ms()
     timings: dict[str, int] = {}
+    # per-step numbers for the portal's pipeline view (no user content)
+    trace: dict[str, Any] = {"timings": timings, "status": "answer"}
 
     # 1 ─ cache
     key = cache_key(req)
@@ -216,7 +218,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         opts = [o for o in [resp.pick, *resp.alternatives] if o]
         resp.query_id = await _log_query(req, resp.region, resp.city, resp.lang, resp.intent.model_dump() if resp.intent else {},
                                          None, opts, resp.compared, ["cache"], 0, _now_ms() - t0, None, user_id, device_id,
-                                         cached=True)
+                                         cached=True, trace={"status": "cached", "timings": {"total": _now_ms() - t0}})
         return resp
 
     # 2 ─ understand
@@ -259,8 +261,9 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
 
     max_q = int(cfg.setting("max_clarifying_questions", 1))
     if intent.get("clarifying_question") and not req.clarification and max_q > 0:
+        trace.update(status="clarify", timings={**timings, "total": _now_ms() - t0})
         qid = await _log_query(req, region, city, lang, intent, None, [], 0, models, tokens, _now_ms() - t0, None, user_id, device_id,
-                               clarifying=intent["clarifying_question"])
+                               clarifying=intent["clarifying_question"], trace=trace)
         return AskResponse(**base, query_id=qid, status="clarify", clarifying_question=clean_text(intent["clarifying_question"], 300),
                            timings_ms={**timings, "total": _now_ms() - t0})
 
@@ -286,6 +289,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         hits += more
         report.update({f"{k}+": v for k, v in report2.items()})
     timings["search"] = _now_ms() - t1
+    trace.update(sources=len(domains), providers=dict(report), raw_hits=len(hits))
 
     def _filter(raw_hits: list[Hit], allow: Optional[list[str]]) -> list[Hit]:
         """https + whitelist (or open web), no search/category pages, unique."""
@@ -301,6 +305,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         return (good or listing)[: int(cfg.setting("max_candidates", 16))]
 
     clean = _filter(hits, domains)
+    trace["candidates"] = len(clean)
     weights = cfg.weights_for(region, itype)
     radius = float((cfg.setting("default_radius_km", {}) or {}).get(region, 30))
     user_pt = _user_point(cfg, req, region, city)
@@ -368,6 +373,7 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
             b["flags"] = flags
             b["metrics"] = {k: round(m[k], 2) for k in METRICS}
             b["score"] = total(b["metrics"], weights)
+        trace["extracted_open_web" if open_web else "extracted"] = len(built)
         ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.3])
         if not ranked:  # nothing strong: still give the best partial match rather than nothing
             ranked = dedupe([b for b in built if b["metrics"]["relevance"] >= 0.15])[:1]
@@ -384,14 +390,16 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
         ow_hits, ow_report = await search_all(providers[:2], queries[0], [], n, region)
         report.update({f"open_web:{k}": v for k, v in ow_report.items()})
         ow_clean = _filter(ow_hits, None)
+        trace.update(open_web=True, open_web_hits=len(ow_hits), open_web_candidates=len(ow_clean))
         timings["open_web_search"] = _now_ms() - t3
         if ow_clean:
             clean = ow_clean
             ranked, median = await _extract_rank(ow_clean, open_web=True)
 
     if not ranked:
+        trace.update(status="no_results", timings={**timings, "total": _now_ms() - t0})
         qid = await _log_query(req, region, city, lang, intent, domains, [], len(clean), models, tokens, _now_ms() - t0,
-                               "no_results" if not clean else "no_candidates", user_id, device_id)
+                               "no_results" if not clean else "no_candidates", user_id, device_id, trace=trace)
         return AskResponse(**base, query_id=qid, status="no_results", sources_checked=report, compared=len(clean),
                            message="Nothing reliable found nearby yet.", timings_ms={**timings, "total": _now_ms() - t0})
 
@@ -402,7 +410,9 @@ async def run(cfg: Config, req: AskRequest, *, request_id: str, subject: str, us
     timings["total"] = _now_ms() - t0
 
     # 8 ─ log (best effort; never fails the answer)
-    qid = await _log_query(req, region, city, lang, intent, domains, options, len(clean), models, tokens, timings["total"], None, user_id, device_id)
+    trace.update(ranked=len(ranked), answer_from_open_web=bool(options[0].from_open_web))
+    qid = await _log_query(req, region, city, lang, intent, domains, options, len(clean), models, tokens, timings["total"], None, user_id, device_id,
+                           trace=trace)
     resp = AskResponse(**base, query_id=qid, status="answer", pick=options[0], alternatives=options[1:],
                        local_median_price=round(median, 2) if median else None, compared=len(clean),
                        sources_checked=report, timings_ms=timings)
@@ -429,7 +439,7 @@ async def _examples(cfg: Config, region: str, intent: Optional[str]) -> list[dic
 async def _log_query(req: AskRequest, region: str, city: Optional[str], lang: str, intent: dict[str, Any], domains: Optional[list[str]],
                      options: list[Option], found: int, models: list[str], tokens: int, latency: int, error: Optional[str],
                      user_id: Optional[str], device_id: Optional[str], clarifying: Optional[str] = None,
-                     cached: bool = False) -> Optional[str]:
+                     cached: bool = False, trace: Optional[dict[str, Any]] = None) -> Optional[str]:
     try:
         row = {
             "text": req.query[:500], "lang": lang, "region": region, "city": city, "lat": req.lat, "lng": req.lng,
@@ -437,7 +447,15 @@ async def _log_query(req: AskRequest, region: str, city: Optional[str], lang: st
             "models": models, "tokens": tokens, "latency_ms": latency, "error": error, "user_id": user_id,
             "device_id": device_id, "cached": cached,
         }
-        q = await db.insert("queries", row)
+        if trace is not None:
+            row["trace"] = trace
+        try:
+            q = await db.insert("queries", row)
+        except Exception:
+            if "trace" not in row:
+                raise
+            row.pop("trace")  # DB without the trace column yet (migration 0010): never lose the log line
+            q = await db.insert("queries", row)
         qid = q[0]["id"]
         if options:
             await db.insert("answers", [{
@@ -449,3 +467,9 @@ async def _log_query(req: AskRequest, region: str, city: Optional[str], lang: st
     except Exception as e:
         log.warning("log_query_failed", extra={"error": str(e)[:200]})
         return None
+
+
+async def log_failure(req: AskRequest, code: str, latency_ms: int, user_id: Optional[str], device_id: Optional[str]) -> None:
+    """A request that crashed or ran out of budget still shows up in the portal's pipeline view."""
+    await _log_query(req, req.region or "DE", req.city, req.lang or "en", {}, None, [], 0, [], 0, latency_ms, f"failed:{code}"[:60],
+                     user_id, device_id, trace={"status": "failed", "error": code[:60], "timings": {"total": latency_ms}})
