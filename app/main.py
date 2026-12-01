@@ -21,7 +21,7 @@ from .limits import charge, enforce_request_limits
 from .resilience import UpstreamError, breaker_states, close_client
 from .safety import domain_of, is_safe_url
 from .schemas import (AskRequest, AskResponse, AvailabilityResponse, ErrorResponse, FeedbackRequest, FeedbackResponse, MeResponse,
-                      PingRequest, UsernameRequest, UsernameResult)
+                      PingRequest, RefineRequest, RefineResponse, UsernameRequest, UsernameResult)
 from .settings import settings
 
 observability.setup()
@@ -295,3 +295,23 @@ async def ping(body: PingRequest, who: Principal = Depends(principal)) -> dict[s
         return {"ok": True}  # silently drop floods
     await _touch(who, body.kind, body.app_version, body.platform)
     return {"ok": True}
+
+
+@app.post("/v1/refine", tags=["ask"], response_model=RefineResponse,
+          summary="Optional quick questions for better results (free, not counted in the daily limit)")
+async def refine(body: RefineRequest, request: Request, who: Principal = Depends(principal)) -> RefineResponse:
+    if who.kind == "public":
+        raise HTTPException(401, "sign in (anonymous is fine) first")
+    from .limits import hit
+    from .pipeline import resolve_region
+    from .refine import refine_questions
+    if not await hit(f"refine:{who.subject}", 3600, 40):
+        return RefineResponse(questions=[])  # over the cap: the app just searches without details
+    cfg = await get_config()
+    region, _ = resolve_region(cfg, AskRequest(query=body.query, region=body.region, city=body.city), {})
+    try:
+        qs, _models = await refine_questions(cfg, body.query, body.lang or "en", region, body.city)
+    except Exception as e:  # never block a search because the optional step failed
+        log.warning("refine_failed", extra={"error": str(e)[:160]})
+        qs = []
+    return RefineResponse(questions=qs)

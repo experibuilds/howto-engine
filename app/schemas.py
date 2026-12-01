@@ -132,3 +132,20 @@ class UsernameResult(BaseModel):
 class AvailabilityResponse(BaseModel):
     available: bool
     reason: Optional[str] = None
+
+
+class RefineRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=500)
+    region: Optional[Literal["DE", "PK"]] = None
+    city: Optional[str] = Field(None, max_length=80)
+    lang: Optional[Lang] = None
+
+
+class RefineQuestion(BaseModel):
+    id: str
+    question: str
+    options: list[str]
+
+
+class RefineResponse(BaseModel):
+    questions: list[RefineQuestion] = []

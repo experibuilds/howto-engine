@@ -121,3 +121,18 @@ def test_written_currency_and_conversion():
     assert convert_budget(_CFG, 100000, "PKR", "EUR") == round(100000 / 320, 2)
     assert convert_budget(_CFG, 200, "EUR", "EUR") == 200
     assert convert_budget(Config(), 10, "USD", "EUR") is None
+
+
+def test_refine_normalises_llm_output():
+    from app.refine import _norm
+    qs = _norm([
+        {"id": "Budget!", "question": "Budget?", "options": ["< €100", "€100–200", "€100–200", 300]},
+        {"id": "x", "question": "Only one", "options": ["a"]},
+        {"question": "", "options": ["a", "b"]},
+        {"id": "cond", "question": "Condition?", "options": ["new", "used", "any", "a", "b", "c"]},
+        {"id": "extra", "question": "4th", "options": ["a", "b"]},
+    ])
+    assert [q["id"] for q in qs] == ["budget", "cond", "extra"]
+    assert qs[0]["options"] == ["< €100", "€100–200", "300"]
+    assert len(qs[1]["options"]) == 5
+    assert _norm("nope") == []
